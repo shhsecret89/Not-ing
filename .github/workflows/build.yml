@@ -66,8 +66,8 @@ jobs:
                   applicationId "com.txr.core"
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName "4.0"
+                  versionCode 2
+                  versionName "4.1"
               }
 
               buildTypes {
@@ -197,6 +197,7 @@ jobs:
               private var filePathCallback: ValueCallback<Array<Uri>>? = null
               private var cachedEngineJs: String = ""
               private var cachedUiJs: String = ""
+              private var injectedOnce: Boolean = false
 
               private val fileChooserLauncher = registerForActivityResult(
                   ActivityResultContracts.StartActivityForResult()
@@ -239,6 +240,8 @@ jobs:
                   ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                   ws.useWideViewPort = true
                   ws.loadWithOverviewMode = true
+                  ws.setSupportZoom(true)
+                  ws.builtInZoomControls = false
                   ws.userAgentString =
                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
@@ -248,12 +251,19 @@ jobs:
                   webView.webViewClient = object : WebViewClient() {
                       override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                           super.onPageStarted(view, url, favicon)
-                          injectCoreScripts()
+                          injectedOnce = false
                       }
 
                       override fun onPageFinished(view: WebView?, url: String?) {
                           super.onPageFinished(view, url)
-                          injectCoreScripts()
+                          if (!injectedOnce) {
+                              injectedOnce = true
+                              injectCoreScripts()
+                          }
+                      }
+
+                      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                          return false
                       }
                   }
 
@@ -304,6 +314,16 @@ jobs:
               }
 
               private fun injectCoreScripts() {
+                  val desktopViewportFix = """
+                      (function(){
+                        try {
+                          var meta = document.querySelector('meta[name="viewport"]');
+                          if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport'; document.head.appendChild(meta); }
+                          meta.content = 'width=1280, initial-scale=0.32, minimum-scale=0.25, maximum-scale=2.0, user-scalable=yes';
+                        } catch(e){}
+                      })();
+                  """.trimIndent()
+                  webView.evaluateJavascript(desktopViewportFix, null)
                   if (cachedEngineJs.isNotEmpty()) {
                       webView.evaluateJavascript(cachedEngineJs, null)
                   }
