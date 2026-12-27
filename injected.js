@@ -295,8 +295,15 @@
   function getCtx() {
     if (!audioCtx || audioCtx.state === "closed") {
       try {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
-      } catch (e) { return null; }
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)({
+          latencyHint: "interactive",
+          sampleRate: 48000
+        });
+      } catch (e) {
+        try {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+        } catch (e2) { return null; }
+      }
     }
     if (audioCtx && audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
@@ -976,7 +983,6 @@
     return curve;
   }
 
-  // Hard-Knee Brickwall Clipper Curve (Pro-L2 / KClip style — pins RMS at 0 dBFS cleanly for Opus!)
   function makeHardKneeClipCurve(drive, ceiling) {
     const n = 2048;
     const curve = new Float32Array(n);
@@ -1019,7 +1025,7 @@
     return impulse;
   }
 
-  // --- SINGLE-STAGE SMOOTH BG & BREATH KILLER ---
+  // --- SINGLE-STAGE SMOOTH BG & BREATH KILLER (NO DEAD-AIR CUTS) ---
   function createSmartBgVoiceRemover(ctx) {
     const input = ctx.createGain();
     const output = ctx.createGain();
@@ -1029,19 +1035,19 @@
 
     const roomHP = ctx.createBiquadFilter();
     roomHP.type = "highpass";
-    roomHP.frequency.value = 100;
+    roomHP.frequency.value = 95;
     roomHP.Q.value = 0.707;
 
     const scHP = ctx.createBiquadFilter();
     scHP.type = "highpass";
-    scHP.frequency.value = 260;
+    scHP.frequency.value = 240;
     const scLP = ctx.createBiquadFilter();
     scLP.type = "lowpass";
-    scLP.frequency.value = 2500;
+    scLP.frequency.value = 2800;
 
     const scAnalyser = ctx.createAnalyser();
     scAnalyser.fftSize = 256;
-    scAnalyser.smoothingTimeConstant = 0.15;
+    scAnalyser.smoothingTimeConstant = 0.25;
 
     const dryBypass = ctx.createGain();
     const wetEnable = ctx.createGain();
@@ -1061,12 +1067,12 @@
     const scData = new Uint8Array(scAnalyser.fftSize);
     let active = !!STATE.bgClean;
     let alive = true;
-    let gateOpen = false;
+    let gateOpen = true;
     let lastVoiceMs = 0;
-    let noiseFloor = 0.008;
+    let noiseFloor = 0.006;
 
-    const HOLD_MS = 180;
-    const FLOOR_GAIN = 0.0004;
+    const HOLD_MS = 280;
+    const FLOOR_GAIN = 0.03;
 
     function tick() {
       if (!alive) return;
@@ -1081,30 +1087,28 @@
         const now = performance.now();
 
         if (!gateOpen) {
-          noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.04) * 0.04;
+          noiseFloor = noiseFloor * 0.96 + Math.min(rms, 0.03) * 0.04;
         }
 
-        const openThresh  = Math.max(0.032, noiseFloor * 2.9);
-        const closeThresh = Math.max(0.010, noiseFloor * 1.4);
+        const openThresh  = Math.max(0.018, noiseFloor * 2.2);
+        const closeThresh = Math.max(0.008, noiseFloor * 1.2);
         const t = ctx.currentTime;
 
         if (!gateOpen) {
           if (rms >= openThresh) {
             gateOpen = true;
             lastVoiceMs = now;
-            gateGain.gain.cancelScheduledValues(t);
-            gateGain.gain.setTargetAtTime(1.0, t, 0.002);
+            gateGain.gain.setTargetAtTime(1.0, t, 0.008);
           } else {
-            gateGain.gain.setTargetAtTime(FLOOR_GAIN, t, 0.04);
+            gateGain.gain.setTargetAtTime(FLOOR_GAIN, t, 0.06);
           }
         } else {
           if (rms >= closeThresh) {
             lastVoiceMs = now;
-            gateGain.gain.setTargetAtTime(1.0, t, 0.006);
+            gateGain.gain.setTargetAtTime(1.0, t, 0.012);
           } else if (now - lastVoiceMs > HOLD_MS) {
             gateOpen = false;
-            gateGain.gain.cancelScheduledValues(t);
-            gateGain.gain.setTargetAtTime(FLOOR_GAIN, t, 0.07);
+            gateGain.gain.setTargetAtTime(FLOOR_GAIN, t, 0.09);
           }
         }
       }
@@ -1120,9 +1124,8 @@
       dryBypass.gain.setValueAtTime(active ? 0 : 1, t);
       wetEnable.gain.setValueAtTime(active ? 1 : 0, t);
       if (!active) {
-        gateOpen = false;
-        gateGain.gain.cancelScheduledValues(t);
-        gateGain.gain.setValueAtTime(1.0, t);
+        gateOpen = true;
+        gateGain.gain.setTargetAtTime(1.0, t, 0.01);
       }
     }
 
@@ -1178,7 +1181,7 @@
     return { input, output, applyMode };
   }
 
-  // --- ADVANCED REAL PC +15dB STUDIO MIC BOOST ---
+  // --- BALANCED PC +15dB STUDIO MIC BOOST (NO OPUS STARVATION) ---
   function createProStudioMicBoost(ctx) {
     const input = ctx.createGain();
     const output = ctx.createGain();
@@ -1187,7 +1190,7 @@
     const wetEnable = ctx.createGain();
 
     const pcPreamp = ctx.createGain();
-    pcPreamp.gain.value = 5.62;
+    pcPreamp.gain.value = 2.6;
 
     const rumbleHP = ctx.createBiquadFilter();
     rumbleHP.type = "highpass";
@@ -1197,50 +1200,50 @@
     const proxWarmth = ctx.createBiquadFilter();
     proxWarmth.type = "lowshelf";
     proxWarmth.frequency.value = 140;
-    proxWarmth.gain.value = 4.2;
+    proxWarmth.gain.value = 3.5;
 
     const mudCut = ctx.createBiquadFilter();
     mudCut.type = "peaking";
     mudCut.frequency.value = 340;
-    mudCut.Q.value = 1.3;
-    mudCut.gain.value = -5.5;
+    mudCut.Q.value = 1.2;
+    mudCut.gain.value = -4.0;
 
     const presence = ctx.createBiquadFilter();
     presence.type = "peaking";
     presence.frequency.value = 3200;
     presence.Q.value = 0.85;
-    presence.gain.value = 5.5;
+    presence.gain.value = 4.5;
 
     const crispness = ctx.createBiquadFilter();
     crispness.type = "peaking";
     crispness.frequency.value = 5200;
-    crispness.Q.value = 1.2;
-    crispness.gain.value = 3.0;
+    crispness.Q.value = 1.1;
+    crispness.gain.value = 2.5;
 
     const deEss = ctx.createBiquadFilter();
     deEss.type = "peaking";
     deEss.frequency.value = 7200;
-    deEss.Q.value = 2.4;
-    deEss.gain.value = -2.0;
+    deEss.Q.value = 2.2;
+    deEss.gain.value = -1.8;
 
     const studioAir = ctx.createBiquadFilter();
     studioAir.type = "highshelf";
     studioAir.frequency.value = 11000;
-    studioAir.gain.value = 3.5;
+    studioAir.gain.value = 2.8;
 
     const optoComp = ctx.createDynamicsCompressor();
-    optoComp.threshold.value = -14;
-    optoComp.knee.value      = 6;
-    optoComp.ratio.value     = 6.0;
-    optoComp.attack.value    = 0.003;
-    optoComp.release.value   = 0.08;
+    optoComp.threshold.value = -18;
+    optoComp.knee.value      = 8;
+    optoComp.ratio.value     = 4.5;
+    optoComp.attack.value    = 0.005;
+    optoComp.release.value   = 0.09;
 
     const studioMakeup = ctx.createGain();
-    studioMakeup.gain.value = 3.8;
+    studioMakeup.gain.value = 1.85;
 
     const analogWarmth = ctx.createWaveShaper();
-    analogWarmth.curve = makeVocalSoftClipCurve(1.45);
-    analogWarmth.oversample = "4x";
+    analogWarmth.curve = makeVocalSoftClipCurve(1.35);
+    analogWarmth.oversample = "2x";
 
     input.connect(dryBypass);
     dryBypass.connect(output);
@@ -1264,8 +1267,8 @@
       const t = ctx.currentTime;
       dryBypass.gain.cancelScheduledValues(t);
       wetEnable.gain.cancelScheduledValues(t);
-      dryBypass.gain.setValueAtTime(active ? 0 : 1, t);
-      wetEnable.gain.setValueAtTime(active ? 1 : 0, t);
+      dryBypass.gain.setTargetAtTime(active ? 0 : 1, t, 0.025);
+      wetEnable.gain.setTargetAtTime(active ? 1 : 0, t, 0.025);
     }
 
     setEnabled(STATE.proMic);
@@ -1280,7 +1283,7 @@
     };
   }
 
-  // --- PURE MONO-LOCKED STEREO HAAS WIDENER (ZERO VC PHASE CANCELLATION AT 100/200dB!) ---
+  // --- PURE MONO-LOCKED STEREO HAAS WIDENER ---
   function createStereoHaasWidener(ctx) {
     const input = ctx.createGain();
     const output = ctx.createGain();
@@ -1311,12 +1314,12 @@
       const w = Math.max(0, Math.min(100, Number(STATE.stereoWidth) || 0));
       const frac = w / 100;
       if (frac <= 0.01) {
-        dryBypass.gain.setTargetAtTime(1.0, t, 0.015);
-        wetEnable.gain.setTargetAtTime(0.0, t, 0.015);
+        dryBypass.gain.setTargetAtTime(1.0, t, 0.02);
+        wetEnable.gain.setTargetAtTime(0.0, t, 0.02);
       } else {
-        delayR.delayTime.setTargetAtTime(0.003 + frac * 0.008, t, 0.015);
-        dryBypass.gain.setTargetAtTime(1.0 - frac * 0.65, t, 0.015);
-        wetEnable.gain.setTargetAtTime(0.65 + frac * 0.45, t, 0.015);
+        delayR.delayTime.setTargetAtTime(0.003 + frac * 0.008, t, 0.02);
+        dryBypass.gain.setTargetAtTime(1.0 - frac * 0.65, t, 0.02);
+        wetEnable.gain.setTargetAtTime(0.65 + frac * 0.45, t, 0.02);
       }
     }
 
@@ -1332,7 +1335,7 @@
     };
   }
 
-  // --- PC-KILLER ENGINE: OTT PARALLEL UPWARD + 3-BAND SATURN SATURATION + STACKED BRICKWALL CLIPPER ---
+  // --- PC-KILLER ENGINE: OTT PARALLEL UPWARD + 3-BAND SATURN + SAFE BRICKWALL ---
   function createPCCrystalBoost(ctx) {
     const input = ctx.createGain();
     const output = ctx.createGain();
@@ -1341,7 +1344,7 @@
     const wetEnable = ctx.createGain();
 
     const pcCal = ctx.createGain();
-    pcCal.gain.value = 1.95;
+    pcCal.gain.value = 1.5;
 
     const subCut = ctx.createBiquadFilter();
     subCut.type = "highpass";
@@ -1351,47 +1354,46 @@
     const body = ctx.createBiquadFilter();
     body.type = "lowshelf";
     body.frequency.value = 155;
-    body.gain.value = 2.8;
+    body.gain.value = 2.6;
 
     const boxCut = ctx.createBiquadFilter();
     boxCut.type = "peaking";
     boxCut.frequency.value = 380;
     boxCut.Q.value = 1.2;
-    boxCut.gain.value = -4.2;
+    boxCut.gain.value = -3.8;
 
     const hollowCut = ctx.createBiquadFilter();
     hollowCut.type = "peaking";
     hollowCut.frequency.value = 850;
     hollowCut.Q.value = 1.5;
-    hollowCut.gain.value = -1.8;
+    hollowCut.gain.value = -1.5;
 
     const clarity = ctx.createBiquadFilter();
     clarity.type = "peaking";
     clarity.frequency.value = 3100;
     clarity.Q.value = 0.85;
-    clarity.gain.value = 4.8;
+    clarity.gain.value = 4.5;
 
     const consonant = ctx.createBiquadFilter();
     consonant.type = "peaking";
     consonant.frequency.value = 5200;
     consonant.Q.value = 1.15;
-    consonant.gain.value = 4.5;
+    consonant.gain.value = 4.0;
 
     const air = ctx.createBiquadFilter();
     air.type = "highshelf";
     air.frequency.value = 9500;
-    air.gain.value = 2.4;
+    air.gain.value = 2.2;
 
     const preDrive = ctx.createGain();
 
-    // --- SATURN 2 STYLE: 3-BAND MULTIBAND WITH INDIVIDUAL PER-BAND SATURATORS ---
     const lowLP = ctx.createBiquadFilter();
     lowLP.type = "lowpass"; lowLP.frequency.value = 260; lowLP.Q.value = 0.707;
     const compLow = ctx.createDynamicsCompressor();
-    compLow.threshold.value = -10; compLow.knee.value = 4; compLow.ratio.value = 4;
-    compLow.attack.value = 0.008; compLow.release.value = 0.045;
+    compLow.threshold.value = -12; compLow.knee.value = 6; compLow.ratio.value = 3.5;
+    compLow.attack.value = 0.008; compLow.release.value = 0.05;
     const satLow = ctx.createWaveShaper();
-    satLow.curve = makeVocalSoftClipCurve(1.4);
+    satLow.curve = makeVocalSoftClipCurve(1.3);
     satLow.oversample = "2x";
     const gainLow = ctx.createGain(); gainLow.gain.value = 1.0;
 
@@ -1400,36 +1402,35 @@
     const midLP = ctx.createBiquadFilter();
     midLP.type = "lowpass"; midLP.frequency.value = 3200; midLP.Q.value = 0.707;
     const compMid = ctx.createDynamicsCompressor();
-    compMid.threshold.value = -10; compMid.knee.value = 4; compMid.ratio.value = 4;
-    compMid.attack.value = 0.009; compMid.release.value = 0.030;
+    compMid.threshold.value = -12; compMid.knee.value = 6; compMid.ratio.value = 4;
+    compMid.attack.value = 0.009; compMid.release.value = 0.035;
     const satMid = ctx.createWaveShaper();
-    satMid.curve = makeVocalSoftClipCurve(1.5);
-    satMid.oversample = "4x";
-    const gainMid = ctx.createGain(); gainMid.gain.value = 1.45;
+    satMid.curve = makeVocalSoftClipCurve(1.4);
+    satMid.oversample = "2x";
+    const gainMid = ctx.createGain(); gainMid.gain.value = 1.35;
 
     const highHP = ctx.createBiquadFilter();
     highHP.type = "highpass"; highHP.frequency.value = 3200; highHP.Q.value = 0.707;
     const compHigh = ctx.createDynamicsCompressor();
-    compHigh.threshold.value = -12; compHigh.knee.value = 4; compHigh.ratio.value = 4;
-    compHigh.attack.value = 0.007; compHigh.release.value = 0.024;
+    compHigh.threshold.value = -14; compHigh.knee.value = 6; compHigh.ratio.value = 4;
+    compHigh.attack.value = 0.007; compHigh.release.value = 0.03;
     const satHigh = ctx.createWaveShaper();
-    satHigh.curve = makeVocalSoftClipCurve(1.3);
+    satHigh.curve = makeVocalSoftClipCurve(1.25);
     satHigh.oversample = "2x";
-    const gainHigh = ctx.createGain(); gainHigh.gain.value = 1.35;
+    const gainHigh = ctx.createGain(); gainHigh.gain.value = 1.25;
 
-    // --- XFER OTT STYLE: PARALLEL UPWARD COMPRESSION PATH ---
     const ottHP = ctx.createBiquadFilter();
     ottHP.type = "highpass"; ottHP.frequency.value = 180; ottHP.Q.value = 0.707;
     const ottPreGain = ctx.createGain();
-    ottPreGain.gain.value = 6.0;
+    ottPreGain.gain.value = 2.8;
     const ottComp = ctx.createDynamicsCompressor();
-    ottComp.threshold.value = -44;
-    ottComp.knee.value = 0;
-    ottComp.ratio.value = 20;
-    ottComp.attack.value = 0.002;
-    ottComp.release.value = 0.032;
+    ottComp.threshold.value = -36;
+    ottComp.knee.value = 4;
+    ottComp.ratio.value = 12;
+    ottComp.attack.value = 0.004;
+    ottComp.release.value = 0.045;
     const ottShaper = ctx.createWaveShaper();
-    ottShaper.curve = makeVocalSoftClipCurve(2.2);
+    ottShaper.curve = makeVocalSoftClipCurve(1.8);
     ottShaper.oversample = "2x";
     const ottMixGain = ctx.createGain();
     ottMixGain.gain.value = 0.0;
@@ -1448,7 +1449,7 @@
 
     const softShaper = ctx.createWaveShaper();
     softShaper.curve = makeVocalSoftClipCurve(1.1);
-    softShaper.oversample = "4x";
+    softShaper.oversample = "2x";
 
     const postDeMud = ctx.createBiquadFilter();
     postDeMud.type = "peaking";
@@ -1463,8 +1464,8 @@
     postClarity.gain.value = 0;
 
     const brickwallShaper = ctx.createWaveShaper();
-    brickwallShaper.curve = makeHardKneeClipCurve(1.0, 0.98);
-    brickwallShaper.oversample = "4x";
+    brickwallShaper.curve = makeHardKneeClipCurve(1.0, 0.96);
+    brickwallShaper.oversample = "2x";
 
     const postMakeup = ctx.createGain();
     postMakeup.gain.value = 1.0;
@@ -1523,19 +1524,19 @@
       const clampedDb = Math.max(0, Math.min(200, Number(db) || 0));
 
       let preDb = 0;
-      let compThresh = -8;
-      let compRatio = 4;
-      let compRelease = 0.055;
+      let compThresh = -10;
+      let compRatio = 3.5;
+      let compRelease = 0.06;
       let subHz = 90;
-      let bodyDb = 2.8;
-      let boxDb = -4.2;
+      let bodyDb = 2.6;
+      let boxDb = -3.8;
       let lowG = 1.0;
-      let midG = 1.35;
-      let highG = 1.25;
+      let midG = 1.25;
+      let highG = 1.15;
       let bandSat = 1.2;
       let ottMix = 0.0;
       let emphDb = 0;
-      let consDb = 4.0;
+      let consDb = 3.5;
       let sDrive = 1.0;
       let shapeK = 1.1;
       let brickDrive = 1.0;
@@ -1545,101 +1546,90 @@
 
       if (clampedDb <= 10) {
         const f = clampedDb / 10;
-        preDb = clampedDb * 0.9;
-        compThresh = -8;
-        compRatio = 3.5;
-        compRelease = 0.060;
-        ottMix = f * 0.15;
-        makeup = 1.0 + f * 0.65;
+        preDb = clampedDb * 0.7;
+        ottMix = f * 0.12;
+        makeup = 1.0 + f * 0.45;
       } else if (clampedDb <= 25) {
         const f = (clampedDb - 10) / 15;
-        preDb = 9 + f * 12;
-        compThresh = -8 - f * 6;
-        compRatio = 3.5 + f * 4.5;
-        compRelease = 0.050;
-        subHz = 90 + f * 10;
-        bandSat = 1.2 + f * 0.4;
-        ottMix = 0.15 + f * 0.35;
-        emphDb = f * 2.0;
-        consDb = 4.0 + f * 1.5;
-        sDrive = 1.0 + f * 0.35;
-        shapeK = 1.1 + f * 0.45;
-        brickDrive = 1.0 + f * 0.35;
-        makeup = 1.65 + f * 1.85;
+        preDb = 7 + f * 8;
+        compThresh = -10 - f * 5;
+        compRatio = 3.5 + f * 3.5;
+        bandSat = 1.2 + f * 0.35;
+        ottMix = 0.12 + f * 0.25;
+        sDrive = 1.0 + f * 0.25;
+        shapeK = 1.1 + f * 0.35;
+        brickDrive = 1.0 + f * 0.25;
+        makeup = 1.45 + f * 1.1;
       } else if (clampedDb <= 50) {
         const f = (clampedDb - 25) / 25;
-        preDb = 21 + f * 10;
-        compThresh = -14 - f * 6;
-        compRatio = 8 + f * 4;
-        compRelease = 0.038;
-        subHz = 100 + f * 15;
-        bodyDb = 2.8 - f * 0.8;
-        boxDb = -4.2 - f * 1.0;
-        lowG = 1.0 - f * 0.18;
-        midG = 1.35 + f * 0.25;
-        highG = 1.25 + f * 0.25;
-        bandSat = 1.6 + f * 0.6;
-        ottMix = 0.50 + f * 0.55;
-        emphDb = 2.0 + f * 2.5;
-        consDb = 5.5 + f * 1.5;
-        sDrive = 1.35 + f * 0.45;
-        shapeK = 1.55 + f * 0.65;
-        brickDrive = 1.35 + f * 0.55;
-        postMudDb = -f * 1.5;
-        postClarDb = f * 2.2;
-        makeup = 3.5 + f * 6.0;
+        preDb = 15 + f * 7;
+        compThresh = -15 - f * 5;
+        compRatio = 7 + f * 3;
+        subHz = 95 + f * 15;
+        boxDb = -3.8 - f * 0.8;
+        lowG = 1.0 - f * 0.15;
+        midG = 1.25 + f * 0.2;
+        highG = 1.15 + f * 0.2;
+        bandSat = 1.55 + f * 0.45;
+        ottMix = 0.37 + f * 0.38;
+        emphDb = f * 2.5;
+        consDb = 3.5 + f * 1.5;
+        sDrive = 1.25 + f * 0.35;
+        shapeK = 1.45 + f * 0.45;
+        brickDrive = 1.25 + f * 0.4;
+        postMudDb = -f * 1.2;
+        postClarDb = f * 1.8;
+        makeup = 2.55 + f * 2.5;
       } else if (clampedDb <= 100) {
         const f = (clampedDb - 50) / 50;
-        preDb = 31 + f * 9;
-        compThresh = -20 - f * 6;
-        compRatio = 12 + f * 4;
-        compRelease = 0.030 - f * 0.006;
-        subHz = 115 + f * 10;
-        bodyDb = 2.0 - f * 0.5;
-        boxDb = -5.2 - f * 0.8;
-        lowG = 0.82 - f * 0.10;
-        midG = 1.60 + f * 0.25;
-        highG = 1.50 + f * 0.25;
-        bandSat = 2.2 + f * 0.9;
-        ottMix = 1.05 + f * 0.55;
-        emphDb = 4.5 + f * 2.5;
-        consDb = 7.0 + f * 1.5;
-        sDrive = 1.80 + f * 0.55;
-        shapeK = 2.20 + f * 0.70;
-        brickDrive = 1.90 + f * 0.80;
-        postMudDb = -1.5 - f * 1.2;
-        postClarDb = 2.2 + f * 1.8;
-        makeup = 9.5 + f * 16.5;
+        preDb = 22 + f * 6;
+        compThresh = -20 - f * 4;
+        compRatio = 10 + f * 3;
+        compRelease = 0.045;
+        subHz = 110 + f * 10;
+        boxDb = -4.6 - f * 0.7;
+        lowG = 0.85 - f * 0.1;
+        midG = 1.45 + f * 0.2;
+        highG = 1.35 + f * 0.2;
+        bandSat = 2.0 + f * 0.5;
+        ottMix = 0.75 + f * 0.35;
+        emphDb = 2.5 + f * 2.0;
+        consDb = 5.0 + f * 1.2;
+        sDrive = 1.6 + f * 0.35;
+        shapeK = 1.9 + f * 0.45;
+        brickDrive = 1.65 + f * 0.45;
+        postMudDb = -1.2 - f * 1.0;
+        postClarDb = 1.8 + f * 1.2;
+        makeup = 5.05 + f * 4.5;
       } else {
         const f = (clampedDb - 100) / 100;
-        preDb = 40 + f * 7;
-        compThresh = -26 - f * 6;
-        compRatio = 16 + f * 4;
-        compRelease = 0.024 - f * 0.004;
-        subHz = 125 + f * 10;
-        bodyDb = 1.5 - f * 0.5;
-        boxDb = -6.0 - f * 1.0;
-        lowG = 0.72 - f * 0.04;
-        midG = 1.85 + f * 0.25;
-        highG = 1.75 + f * 0.25;
-        bandSat = 3.1 + f * 1.1;
-        ottMix = 1.60 + f * 0.65;
-        emphDb = 7.0 + f * 2.5;
-        consDb = 8.5 + f * 1.5;
-        sDrive = 2.35 + f * 0.75;
-        shapeK = 2.90 + f * 1.00;
-        brickDrive = 2.70 + f * 1.10;
-        postMudDb = -2.7 - f * 1.3;
-        postClarDb = 4.0 + f * 1.8;
-        makeup = 26.0 + f * 32.0;
+        preDb = 28 + f * 5;
+        compThresh = -24 - f * 4;
+        compRatio = 13 + f * 3;
+        compRelease = 0.038;
+        subHz = 120 + f * 10;
+        boxDb = -5.3 - f * 0.7;
+        lowG = 0.75 - f * 0.05;
+        midG = 1.65 + f * 0.2;
+        highG = 1.55 + f * 0.2;
+        bandSat = 2.5 + f * 0.5;
+        ottMix = 1.1 + f * 0.3;
+        emphDb = 4.5 + f * 1.8;
+        consDb = 6.2 + f * 1.0;
+        sDrive = 1.95 + f * 0.35;
+        shapeK = 2.35 + f * 0.45;
+        brickDrive = 2.1 + f * 0.45;
+        postMudDb = -2.2 - f * 0.8;
+        postClarDb = 3.0 + f * 1.0;
+        makeup = 9.55 + f * 5.5;
       }
 
-      const driveLinear = Math.pow(10, preDb / 20);
+      const driveLinear = Math.pow(10, Math.min(33, preDb) / 20);
       satLow.curve = makeVocalSoftClipCurve(Math.max(1.1, bandSat * 0.75));
       satMid.curve = makeVocalSoftClipCurve(bandSat);
       satHigh.curve = makeVocalSoftClipCurve(Math.max(1.1, bandSat * 0.8));
       softShaper.curve = makeVocalSoftClipCurve(shapeK);
-      brickwallShaper.curve = makeHardKneeClipCurve(brickDrive, 0.985);
+      brickwallShaper.curve = makeHardKneeClipCurve(brickDrive, 0.96);
 
       dryBypass.gain.cancelScheduledValues(t);
       wetEnable.gain.cancelScheduledValues(t);
@@ -1647,29 +1637,29 @@
       satDrive.gain.cancelScheduledValues(t);
       postMakeup.gain.cancelScheduledValues(t);
 
-      dryBypass.gain.setValueAtTime(enabled ? 0 : 1, t);
-      wetEnable.gain.setValueAtTime(enabled ? 1 : 0, t);
-      preDrive.gain.setTargetAtTime(driveLinear, t, 0.01);
-      satDrive.gain.setTargetAtTime(sDrive, t, 0.01);
-      postMakeup.gain.setTargetAtTime(makeup, t, 0.01);
-      ottMixGain.gain.setTargetAtTime(ottMix, t, 0.015);
+      dryBypass.gain.setTargetAtTime(enabled ? 0 : 1, t, 0.025);
+      wetEnable.gain.setTargetAtTime(enabled ? 1 : 0, t, 0.025);
+      preDrive.gain.setTargetAtTime(driveLinear, t, 0.025);
+      satDrive.gain.setTargetAtTime(sDrive, t, 0.025);
+      postMakeup.gain.setTargetAtTime(Math.min(16, makeup), t, 0.025);
+      ottMixGain.gain.setTargetAtTime(Math.min(1.4, ottMix), t, 0.03);
 
-      subCut.frequency.setTargetAtTime(subHz, t, 0.02);
-      body.gain.setTargetAtTime(bodyDb, t, 0.02);
-      boxCut.gain.setTargetAtTime(boxDb, t, 0.02);
-      gainLow.gain.setTargetAtTime(lowG, t, 0.02);
-      gainMid.gain.setTargetAtTime(midG, t, 0.02);
-      gainHigh.gain.setTargetAtTime(highG, t, 0.02);
+      subCut.frequency.setTargetAtTime(subHz, t, 0.03);
+      body.gain.setTargetAtTime(bodyDb, t, 0.03);
+      boxCut.gain.setTargetAtTime(boxDb, t, 0.03);
+      gainLow.gain.setTargetAtTime(lowG, t, 0.03);
+      gainMid.gain.setTargetAtTime(midG, t, 0.03);
+      gainHigh.gain.setTargetAtTime(highG, t, 0.03);
 
       [compLow, compMid, compHigh].forEach((c, idx) => {
-        c.threshold.setTargetAtTime(compThresh - (idx === 2 ? 2 : 0), t, 0.01);
-        c.ratio.setTargetAtTime(compRatio, t, 0.01);
-        c.release.setTargetAtTime(compRelease * (idx === 0 ? 1.3 : idx === 2 ? 0.8 : 1.0), t, 0.01);
+        c.threshold.setTargetAtTime(compThresh - (idx === 2 ? 2 : 0), t, 0.025);
+        c.ratio.setTargetAtTime(compRatio, t, 0.025);
+        c.release.setTargetAtTime(compRelease * (idx === 0 ? 1.3 : idx === 2 ? 0.85 : 1.0), t, 0.025);
       });
-      preEmph.gain.setTargetAtTime(emphDb, t, 0.01);
-      consonant.gain.setTargetAtTime(consDb, t, 0.01);
-      postDeMud.gain.setTargetAtTime(postMudDb, t, 0.02);
-      postClarity.gain.setTargetAtTime(postClarDb, t, 0.02);
+      preEmph.gain.setTargetAtTime(emphDb, t, 0.025);
+      consonant.gain.setTargetAtTime(consDb, t, 0.025);
+      postDeMud.gain.setTargetAtTime(postMudDb, t, 0.03);
+      postClarity.gain.setTargetAtTime(postClarDb, t, 0.03);
     }
 
     update(STATE.pcBoost.enabled, STATE.pcBoost.db);
@@ -1741,15 +1731,14 @@
         break;
       }
       case "distort 2.0": {
-        const ps = createPitchShifter(ctx); ps.setPitchOffset(-0.20); 
+        const ps = createPitchShifter(ctx); ps.setPitchOffset(-0.20);
         const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 130;
-        const peak = ctx.createBiquadFilter(); peak.type = "peaking"; peak.frequency.value = 3800; peak.Q.value = 0.5; peak.gain.value = 40; 
+        const peak = ctx.createBiquadFilter(); peak.type = "peaking"; peak.frequency.value = 3800; peak.Q.value = 0.5; peak.gain.value = 40;
         const preGain = ctx.createGain(); preGain.gain.value = 500.0;
         const ws = ctx.createWaveShaper(); ws.curve = makeDistortionCurve(2000); ws.oversample = "4x";
         const comp = ctx.createDynamicsCompressor();
         comp.threshold.value = -100; comp.knee.value = 0; comp.ratio.value = 50; comp.attack.value = 0.001; comp.release.value = 0.02;
         const postGain = ctx.createGain(); postGain.gain.value = 150.0;
-
         input.connect(ps.input); ps.output.connect(hp); hp.connect(peak); peak.connect(preGain);
         preGain.connect(ws); ws.connect(comp); comp.connect(postGain); postGain.connect(output);
         break;
@@ -1760,56 +1749,22 @@
         for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1);
         const noiseSrc = ctx.createBufferSource();
         noiseSrc.buffer = noiseBuf; noiseSrc.loop = true;
-
         const noiseFilter = ctx.createBiquadFilter();
-        noiseFilter.type = "bandpass";
-        noiseFilter.frequency.value = 1500;
-        noiseFilter.Q.value = 0.8;
-
-        const noiseGain = ctx.createGain();
-        noiseGain.gain.value = 25.0; 
-
-        noiseSrc.connect(noiseFilter);
-        noiseFilter.connect(noiseGain);
-        noiseSrc.start();
-        
-        disposers.push(() => { 
-            try { 
-                noiseSrc.stop(); 
-                noiseSrc.disconnect(); 
-                noiseFilter.disconnect();
-                noiseGain.disconnect();
-            } catch(e){} 
-        });
-
-        const ps = createPitchShifter(ctx);
-        ps.setPitchOffset(-0.25); 
-        
-        const eqBass = ctx.createBiquadFilter();
-        eqBass.type = "lowshelf"; eqBass.frequency.value = 150; eqBass.gain.value = 20; 
-
-        const eqHigh = ctx.createBiquadFilter();
-        eqHigh.type = "peaking"; eqHigh.frequency.value = 3000; eqHigh.Q.value = 0.5; eqHigh.gain.value = 35; 
-
-        input.connect(ps.input);
-        ps.output.connect(eqBass);
-        eqBass.connect(eqHigh);
-
-        const massiveVoiceGain = ctx.createGain();
-        massiveVoiceGain.gain.value = 10000000.0;
-
-        eqHigh.connect(massiveVoiceGain);
-
-        massiveVoiceGain.connect(output);
-        noiseGain.connect(output);
+        noiseFilter.type = "bandpass"; noiseFilter.frequency.value = 1500; noiseFilter.Q.value = 0.8;
+        const noiseGain = ctx.createGain(); noiseGain.gain.value = 25.0;
+        noiseSrc.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseSrc.start();
+        disposers.push(() => { try { noiseSrc.stop(); } catch(e){} });
+        const ps = createPitchShifter(ctx); ps.setPitchOffset(-0.25);
+        const eqBass = ctx.createBiquadFilter(); eqBass.type = "lowshelf"; eqBass.frequency.value = 150; eqBass.gain.value = 20;
+        const eqHigh = ctx.createBiquadFilter(); eqHigh.type = "peaking"; eqHigh.frequency.value = 3000; eqHigh.Q.value = 0.5; eqHigh.gain.value = 35;
+        input.connect(ps.input); ps.output.connect(eqBass); eqBass.connect(eqHigh);
+        const massiveVoiceGain = ctx.createGain(); massiveVoiceGain.gain.value = 10000000.0;
+        eqHigh.connect(massiveVoiceGain); massiveVoiceGain.connect(output); noiseGain.connect(output);
         break;
       }
       case "distort 4.0": {
-        const bloodyGain = ctx.createGain();
-        bloodyGain.gain.value = 30000000.0;
-
-        input.connect(bloodyGain);
-        bloodyGain.connect(output);
+        const bloodyGain = ctx.createGain(); bloodyGain.gain.value = 30000000.0;
+        input.connect(bloodyGain); bloodyGain.connect(output);
         break;
       }
       case "alien": {
@@ -1890,9 +1845,7 @@
         const f2 = ctx.createBiquadFilter(); f2.type = "bandpass"; f2.frequency.value = 1220; f2.Q.value = 6;
         const f3 = ctx.createBiquadFilter(); f3.type = "bandpass"; f3.frequency.value = 2600; f3.Q.value = 6;
         const sum = ctx.createGain(); sum.gain.value = 1.2;
-        input.connect(f1); f1.connect(sum);
-        input.connect(f2); f2.connect(sum);
-        input.connect(f3); f3.connect(sum);
+        input.connect(f1); f1.connect(sum); input.connect(f2); f2.connect(sum); input.connect(f3); f3.connect(sum);
         sum.connect(output);
         break;
       }
@@ -1941,19 +1894,16 @@
       .connect(air).connect(comp).connect(guard).connect(wet).connect(master);
 
     function sync() {
-      const isLoudDominance = STATE.proMic ||
-        (STATE.pcBoost.enabled && STATE.pcBoost.db > 25) ||
+      const isLoudDominance =
+        (STATE.pcBoost.enabled && STATE.pcBoost.db > 50) ||
         STATE.effect === "distort 3.0" || STATE.effect === "distort 4.0";
       const on = STATE.crystalVoice && !isLoudDominance;
-      dry.gain.setTargetAtTime(on ? 0 : 1, ctx.currentTime, 0.009);
-      wet.gain.setTargetAtTime(on ? lift : 0, ctx.currentTime, 0.009);
+      dry.gain.setTargetAtTime(on ? 0 : 1, ctx.currentTime, 0.02);
+      wet.gain.setTargetAtTime(on ? lift : 0, ctx.currentTime, 0.02);
     }
 
     sync();
-    return {
-      sync,
-      setEnabled() { sync(); }
-    };
+    return { sync, setEnabled() { sync(); } };
   }
 
   function buildChain(ctx, sourceStream) {
@@ -1963,7 +1913,7 @@
     const keepAliveOsc = ctx.createOscillator();
     keepAliveOsc.frequency.value = 22;
     const keepAliveGain = ctx.createGain();
-    keepAliveGain.gain.value = 0.00008;
+    keepAliveGain.gain.value = 0.00002;
     keepAliveOsc.connect(keepAliveGain);
     keepAliveGain.connect(dest);
     try { keepAliveOsc.start(); } catch (e) {}
@@ -1989,53 +1939,24 @@
     const fxIn  = ctx.createGain();
     const fxOut = ctx.createGain();
 
-    const reverbPreDelay = ctx.createDelay(0.15);
-    reverbPreDelay.delayTime.value = 0.055;
-
-    const reverbHP = ctx.createBiquadFilter();
-    reverbHP.type = "highpass";
-    reverbHP.frequency.value = 200;
-
-    const reverbCarve = ctx.createBiquadFilter();
-    reverbCarve.type = "peaking";
-    reverbCarve.frequency.value = 2800;
-    reverbCarve.Q.value = 0.85;
-    reverbCarve.gain.value = -13.0;
-
-    const reverbLP = ctx.createBiquadFilter();
-    reverbLP.type = "lowpass";
-    reverbLP.frequency.value = 4200;
+    const reverbPreDelay = ctx.createDelay(0.15); reverbPreDelay.delayTime.value = 0.055;
+    const reverbHP = ctx.createBiquadFilter(); reverbHP.type = "highpass"; reverbHP.frequency.value = 200;
+    const reverbCarve = ctx.createBiquadFilter(); reverbCarve.type = "peaking"; reverbCarve.frequency.value = 2800; reverbCarve.Q.value = 0.85; reverbCarve.gain.value = -13.0;
+    const reverbLP = ctx.createBiquadFilter(); reverbLP.type = "lowpass"; reverbLP.frequency.value = 4200;
 
     let reverbConv = ctx.createConvolver();
     reverbConv.buffer = buildImpulse(ctx, STATE.reverb.decay, STATE.reverb.roomSize);
 
-    const reverbDrive = ctx.createGain();
-    reverbDrive.gain.value = 1.0;
-
+    const reverbDrive = ctx.createGain(); reverbDrive.gain.value = 1.0;
     const reverbComp = ctx.createDynamicsCompressor();
-    reverbComp.threshold.value = -12;
-    reverbComp.knee.value = 6;
-    reverbComp.ratio.value = 4;
-    reverbComp.attack.value = 0.002;
-    reverbComp.release.value = 0.065;
-
-    const reverbShaper = ctx.createWaveShaper();
-    reverbShaper.curve = makeVocalSoftClipCurve(1.0);
-    reverbShaper.oversample = "2x";
-
-    const reverbDuck = ctx.createGain();
-    reverbDuck.gain.value = 1.0;
-
-    const reverbWet = ctx.createGain();
-    reverbWet.gain.value = 0;
+    reverbComp.threshold.value = -12; reverbComp.knee.value = 6; reverbComp.ratio.value = 4; reverbComp.attack.value = 0.002; reverbComp.release.value = 0.065;
+    const reverbShaper = ctx.createWaveShaper(); reverbShaper.curve = makeVocalSoftClipCurve(1.0); reverbShaper.oversample = "2x";
+    const reverbDuck = ctx.createGain(); reverbDuck.gain.value = 1.0;
+    const reverbWet = ctx.createGain(); reverbWet.gain.value = 0;
     const reverbDry = ctx.createGain(); reverbDry.gain.value = 1;
 
-    const vocalAnchorBP = ctx.createBiquadFilter();
-    vocalAnchorBP.type = "bandpass";
-    vocalAnchorBP.frequency.value = 3000;
-    vocalAnchorBP.Q.value = 0.6;
-    const vocalAnchorGain = ctx.createGain();
-    vocalAnchorGain.gain.value = 0;
+    const vocalAnchorBP = ctx.createBiquadFilter(); vocalAnchorBP.type = "bandpass"; vocalAnchorBP.frequency.value = 3000; vocalAnchorBP.Q.value = 0.6;
+    const vocalAnchorGain = ctx.createGain(); vocalAnchorGain.gain.value = 0;
 
     let reverbConnected = false;
 
@@ -2233,9 +2154,7 @@
         crystal.sync();
       },
 
-      rebuildReverb() {
-        syncReverbRouting();
-      },
+      rebuildReverb() { syncReverbRouting(); },
 
       rebuildReverbImpulse() {
         try { reverbLP.disconnect(reverbConv); } catch (e) {}
@@ -2282,9 +2201,7 @@
         stereoHaas.update();
       },
 
-      updateStereoWidth() {
-        stereoHaas.update();
-      },
+      updateStereoWidth() { stereoHaas.update(); },
 
       updateEchoKill() {
         antiEcho.applyMode(STATE.echoKill);
@@ -2300,9 +2217,7 @@
         } catch (e) {}
       },
 
-      updateBgClean() {
-        bgRemover.setEnabled(STATE.bgClean);
-      },
+      updateBgClean() { bgRemover.setEnabled(STATE.bgClean); },
 
       applyPitch,
 
@@ -2417,831 +2332,4 @@
       }
     };
   }
-
-  const SVG = {
-    robot:     `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="9" width="14" height="10" rx="2"/><rect x="9" y="13" width="2" height="2" fill="currentColor"/><rect x="13" y="13" width="2" height="2" fill="currentColor"/><path d="M9 9V7a3 3 0 0 1 6 0v2"/><line x1="12" y1="4" x2="12" y2="6"/><line x1="5" y1="14" x2="2" y2="14"/><line x1="19" y1="14" x2="22" y2="14"/></svg>`,
-    megaphone: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 9v6h4l6 5V4L7 9H3z"/><path d="M18 9a4 4 0 0 1 0 6"/><path d="M21 6a8 8 0 0 1 0 12"/></svg>`,
-    telephone: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6.6 10.8a15 15 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.24 11.4 11.4 0 0 0 3.6.6 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.6 3.6a1 1 0 0 1-.25 1L6.6 10.8z"/></svg>`,
-    deep:      `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="3" x2="12" y2="21"/><polyline points="6 15 12 21 18 15"/><line x1="7" y1="8" x2="17" y2="8"/></svg>`,
-    chipmunk:  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="21" x2="12" y2="3"/><polyline points="6 9 12 3 18 9"/><line x1="7" y1="16" x2="17" y2="16"/></svg>`,
-    echo:      `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0"/><path d="M6.3 6.3a8 8 0 0 0 0 11.4"/><path d="M17.7 6.3a8 8 0 0 1 0 11.4"/><path d="M3.5 3.5a14 14 0 0 0 0 17"/><path d="M20.5 3.5a14 14 0 0 1 0 17"/></svg>`,
-    distort:   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
-    distort2:  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M2 12h3l3-8 5 16 4-12 3 7h2"/></svg>`,
-    distort3:  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M2 12h2l2-6 4 16 4-12 4 8h4"/></svg>`,
-    distort4:  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" fill="#ff0000" opacity="0.3"/></svg>`,
-    alien:     `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="11" rx="7" ry="9"/><ellipse cx="9" cy="10" rx="2" ry="2.5" fill="currentColor" stroke="none"/><ellipse cx="15" cy="10" rx="2" ry="2.5" fill="currentColor" stroke="none"/><path d="M9 16 Q12 18 15 16"/></svg>`,
-    chorus:    `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
-    flanger:   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 8 Q7 4 12 8 Q17 12 22 8"/><path d="M2 16 Q7 12 12 16 Q17 20 22 16"/></svg>`,
-    bitcrush:  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="4" height="4"/><rect x="10" y="3" width="4" height="4"/><rect x="17" y="3" width="4" height="4"/><rect x="3" y="10" width="4" height="4"/><rect x="17" y="10" width="4" height="4"/><rect x="3" y="17" width="4" height="4"/><rect x="10" y="17" width="4" height="4"/><rect x="17" y="17" width="4" height="4"/></svg>`,
-    tremolo:   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12 Q5 6 8 12 Q11 18 14 12 Q17 6 20 12 Q21.5 15 22 12"/></svg>`,
-    cave:      `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 20 L8 8 L12 14 L16 6 L21 20 Z"/><path d="M3 20 Q12 16 21 20"/></svg>`,
-    radio:     `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="9" width="20" height="13" rx="2"/><path d="M8 9V7"/><path d="M16 9V7"/><circle cx="12" cy="15" r="3"/><line x1="17" y1="12" x2="19" y2="12"/></svg>`,
-    vocalizer: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>`,
-  };
-
-  const EFFECT_LIST = [
-    { id: "robot",     name: "Robot",     svg: SVG.robot,     color: "#ff4d4d" },
-    { id: "megaphone", name: "Megaphone", svg: SVG.megaphone, color: "#ffa64d" },
-    { id: "telephone", name: "Telephone", svg: SVG.telephone, color: "#ff5577" },
-    { id: "deep",      name: "Deep",      svg: SVG.deep,      color: "#cc3333" },
-    { id: "chipmunk",  name: "Chipmunk",  svg: SVG.chipmunk,  color: "#ffcc66" },
-    { id: "echo",      name: "Echo",      svg: SVG.echo,      color: "#ff6666" },
-    { id: "distort",   name: "Distort",   svg: SVG.distort,   color: "#ff3300" },
-    { id: "distort 2.0", name: "Distort 2.0", svg: SVG.distort2, color: "#ff1a1a" },
-    { id: "distort 3.0", name: "Distort 3.0", svg: SVG.distort3, color: "#ff0000" },
-    { id: "distort 4.0", name: "Distort 4.0", svg: SVG.distort4, color: "#e60000" },
-    { id: "alien",     name: "Alien",     svg: SVG.alien,     color: "#aa3344" },
-    { id: "chorus",    name: "Chorus",    svg: SVG.chorus,    color: "#ff5544" },
-    { id: "flanger",   name: "Flanger",   svg: SVG.flanger,   color: "#cc4466" },
-    { id: "bitcrush",  name: "Bitcrush",  svg: SVG.bitcrush,  color: "#ff7755" },
-    { id: "tremolo",   name: "Tremolo",   svg: SVG.tremolo,   color: "#dd4455" },
-    { id: "cave",      name: "Cave",      svg: SVG.cave,      color: "#992233" },
-    { id: "radio",     name: "Radio",     svg: SVG.radio,     color: "#ffaa44" },
-    { id: "vocalizer", name: "Vocalizer", svg: SVG.vocalizer, color: "#cc5566" },
-  ];
-
-  const TABS = ["Mixer", "Effects", "EQ", "Reverb", "Presets"];
-  const PRESETS = [
-    { name: "Demon Throat", master: 1.5, preAmp: 1.4, pitch: -7, effect: "deep",     reverb: { wetMix: 0.4, decay: 3.0, roomSize: 2.5, dry: false } },
-    { name: "Haunted Hall", master: 1.2, preAmp: 1.1, pitch: 0,  effect: "cave",     reverb: { wetMix: 0.6, decay: 5.0, roomSize: 4.0, dry: false } },
-    { name: "Ghost Whisper",master: 0.9, preAmp: 0.8, pitch: 3,  effect: "echo",     reverb: { wetMix: 0.5, decay: 2.5, roomSize: 2.0, dry: false } },
-    { name: "Possessed",    master: 1.6, preAmp: 1.6, pitch: -3, effect: "distort",  reverb: { wetMix: 0.3, decay: 2.0, roomSize: 1.8, dry: false } },
-    { name: "Killer Clown", master: 1.3, preAmp: 1.2, pitch: 5,  effect: "chipmunk", reverb: { wetMix: 0.2, decay: 1.5, roomSize: 1.5, dry: false } },
-    { name: "Chainsaw",     master: 1.8, preAmp: 1.7, pitch: -2, effect: "bitcrush", reverb: { wetMix: 0.1, decay: 1.0, roomSize: 1.0, dry: false } },
-    { name: "Loud Mic",     master: 2.0, preAmp: 2.0, pitch: 0,  effect: null,       reverb: { wetMix: 0,   decay: 3.5, roomSize: 2.3, dry: true  } },
-    { name: "Clean",        master: 1.0, preAmp: 1.0, pitch: 0,  effect: null,       reverb: { wetMix: 0,   decay: 3.5, roomSize: 2.3, dry: true  } },
-  ];
-
-  let UI = null;
-  let activeTab = "Mixer";
-
-  function injectStyles() {
-    if (document.getElementById('txr-core-style')) return;
-    const style = document.createElement('style');
-    style.id = 'txr-core-style';
-    style.innerHTML = `
-      .bc-root {
-        position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
-        pointer-events: none; z-index: 999999;
-        font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-      }
-      .bc-root * { box-sizing: border-box; }
-      .bc-launcher {
-        position: absolute; bottom: 20px; right: 20px;
-        background: #1e1e24; border: 1px solid #333;
-        padding: 12px 24px; border-radius: 25px;
-        box-shadow: 0 4px 15px rgba(0,0,0,0.5);
-        pointer-events: auto; user-select: none;
-        transition: box-shadow 0.2s;
-      }
-      .bc-launcher:hover { box-shadow: 0 6px 20px rgba(255, 51, 68, 0.3); border-color: #444; }
-      .bc-launcher.hidden { display: none; }
-      .bc-launcher-text {
-        font-weight: 800; font-size: 14px; letter-spacing: 1px;
-        background: linear-gradient(90deg, #ff3344, #ff9944);
-        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-      }
-      .bc-panel {
-        position: absolute; width: 340px; background: #121215;
-        border: 1px solid #2a2a30; border-radius: 12px;
-        box-shadow: 0 10px 40px rgba(0,0,0,0.8);
-        display: flex; flex-direction: column; overflow: hidden;
-        pointer-events: auto;
-      }
-      .bc-panel.bc-panel-hidden { display: none; }
-      .bc-header {
-        display: flex; justify-content: space-between; align-items: center;
-        padding: 14px 16px; background: #1a1a1f; border-bottom: 1px solid #2a2a30;
-      }
-      .bc-header-left { display: flex; align-items: center; gap: 10px; }
-      .bc-icon-btn {
-        background: #2a2a30; border: none; color: #aaa;
-        width: 24px; height: 24px; border-radius: 50%; cursor: pointer;
-        display: flex; align-items: center; justify-content: center;
-        font-size: 12px; transition: 0.2s;
-      }
-      .bc-icon-btn:hover { background: #ff3344; color: #fff; }
-      .bc-title {
-        font-weight: 800; font-size: 14px; letter-spacing: 1px;
-        background: linear-gradient(90deg, #ff3344, #ff9944);
-        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-      }
-      .bc-header-right .bc-status {
-        display: flex; align-items: center; gap: 6px;
-        font-size: 10px; font-weight: 700; color: #888; text-transform: uppercase;
-      }
-      .bc-status-dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
-      .bc-status-dot.ready { background: #00ff66; box-shadow: 0 0 8px #00ff66; }
-      .bc-status-text.flash { color: #ff3344; }
-      .bc-tabbar { display: flex; background: #121215; border-bottom: 1px solid #2a2a30; }
-      .bc-tab {
-        flex: 1; padding: 12px 0; background: transparent; border: none;
-        color: #888; font-size: 12px; font-weight: 600; cursor: pointer;
-        border-bottom: 2px solid transparent; transition: 0.2s;
-      }
-      .bc-tab:hover { color: #ccc; background: #1a1a1f; }
-      .bc-tab.active { color: #fff; border-bottom: 2px solid #ff3344; }
-      .bc-body { padding: 16px; background: #121215; min-height: 280px; }
-      .bc-meter-wrap {
-        display: flex; align-items: center; gap: 10px; background: #0a0a0c;
-        padding: 8px 12px; border-radius: 6px; border: 1px solid #222; margin-bottom: 16px;
-      }
-      .bc-meter-label { font-size: 10px; font-weight: 800; color: #666; }
-      .bc-meter { flex: 1; height: 6px; background: #222; border-radius: 3px; overflow: hidden; }
-      .bc-meter-fill { height: 100%; background: linear-gradient(90deg, #00ff66, #ffcc00, #ff3344); transition: width 0.1s; }
-      .bc-meter-val { font-size: 11px; font-family: monospace; color: #fff; width: 45px; text-align: right; }
-      .bc-slider { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
-      .bc-slider-row { display: flex; align-items: center; gap: 12px; }
-      .bc-slider-label { width: 80px; font-size: 11px; font-weight: 600; color: #aaa; }
-      .bc-range { flex: 1; -webkit-appearance: none; height: 4px; background: #333; border-radius: 2px; outline: none; }
-      .bc-range::-webkit-slider-thumb {
-        -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;
-        background: var(--bc-thumb, #fff); cursor: pointer; transition: 0.1s;
-      }
-      .bc-range::-webkit-slider-thumb:hover { transform: scale(1.2); }
-      .bc-slider-value { width: 50px; font-size: 11px; font-family: monospace; text-align: right; color: #fff; background: #1a1a1f; padding: 4px; border-radius: 4px; }
-      .bc-effects-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
-      .bc-fx-cell {
-        background: #1a1a1f; border: 1px solid #2a2a30; border-radius: 8px;
-        padding: 12px 4px; display: flex; flex-direction: column; align-items: center; gap: 6px;
-        cursor: pointer; color: #888; transition: 0.2s;
-      }
-      .bc-fx-cell:hover { background: #222; border-color: #444; color: #ccc; }
-      .bc-fx-cell.active { background: #2a1a1a; border-color: var(--fx-color); color: #fff; }
-      .bc-fx-icon svg { width: 20px; height: 20px; transition: 0.2s; }
-      .bc-fx-cell.active .bc-fx-icon { filter: drop-shadow(0 0 5px var(--fx-color)); color: var(--fx-color); }
-      .bc-fx-name { font-size: 10px; font-weight: 600; }
-      .bc-clear-effect { width: 100%; padding: 10px; background: transparent; border: 1px dashed #444; color: #888; border-radius: 6px; cursor: pointer; font-size: 11px; font-weight: 600; transition: 0.2s; }
-      .bc-clear-effect:hover { border-color: #ff3344; color: #ff3344; background: rgba(255,51,68,0.1); }
-      .bc-eq-grid { display: flex; justify-content: space-between; height: 180px; padding: 10px 0; }
-      .bc-eq-col { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-      .bc-eq-val { font-size: 10px; font-family: monospace; color: #ff9944; font-weight: 600; height: 12px; }
-      .bc-eq-slider { flex: 1; -webkit-appearance: slider-vertical; width: 6px; background: #222; outline: none; border-radius: 3px; }
-      .bc-eq-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; background: #fff; cursor: pointer; }
-      .bc-eq-label { font-size: 10px; color: #888; font-weight: 600; }
-      .bc-preset-list { display: flex; flex-direction: column; gap: 6px; max-height: 250px; overflow-y: auto; }
-      .bc-preset {
-        display: flex; justify-content: flex-start; padding: 12px 16px;
-        background: #1a1a1f; border: 1px solid #2a2a30; border-radius: 6px;
-        cursor: pointer; transition: 0.2s; color: #eee; font-size: 12px; font-weight: 600;
-      }
-      .bc-preset:hover { background: #222; border-color: #444; padding-left: 20px; color: #fff; }
-      .bc-row-end { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
-      .bc-btn-ghost { background: transparent; border: 1px solid #444; color: #aaa; padding: 6px 10px; border-radius: 4px; font-size: 11px; cursor: pointer; transition: 0.2s; }
-      .bc-btn-ghost:hover { background: #333; color: #fff; }
-      .bc-btn-bgclean {
-        background: #1a1a1f; border: 1px solid #333; color: #aaa;
-        padding: 6px 10px; border-radius: 4px; font-size: 11px; font-weight: 700;
-        cursor: pointer; transition: 0.2s;
-      }
-      .bc-btn-bgclean.active {
-        background: rgba(0, 255, 102, 0.14); border-color: #00ff66; color: #00ff66;
-        box-shadow: 0 0 10px rgba(0, 255, 102, 0.25);
-      }
-      .bc-btn-promic {
-        background: #1a1a1f; border: 1px solid #443822; color: #d4b472;
-        padding: 6px 10px; border-radius: 4px; font-size: 11px; font-weight: 700;
-        cursor: pointer; transition: 0.2s;
-      }
-      .bc-btn-promic.active {
-        background: rgba(235, 200, 120, 0.2); border-color: #f5d890; color: #fff6dc;
-        box-shadow: 0 0 10px rgba(235, 200, 120, 0.3);
-      }
-      .bc-footer { text-align: center; padding: 10px; font-size: 10px; color: #555; background: #0a0a0c; border-top: 1px solid #222; }
-      .bc-footer-sig { color: #888; font-weight: bold; }
-    `;
-    document.head.appendChild(style);
-  }
-
-  window.addEventListener("txrcore:cmd", (ev) => {
-    const { type, payload } = ev.detail || {};
-    switch (type) {
-      case "crystal":
-        STATE.crystalVoice = !!payload.enabled;
-        forEachChain(ch => ch.crystal.setEnabled(STATE.crystalVoice));
-        break;
-      case "playerLoad":
-        if (payload && payload.url) {
-          addClipFromUrl(payload.url, payload.name || "Mobile Recording", !!payload.isProcessedRec);
-        }
-        break;
-      case "playerPlay":
-        startPlayback();
-        break;
-      case "playerPause":
-        stopPlayback(false);
-        break;
-      case "playerToggle":
-        if (!STATE.player.loaded) break;
-        if (STATE.player.playing) stopPlayback(false);
-        else startPlayback();
-        break;
-      case "playerStop":
-        stopPlayback(true);
-        break;
-      case "playerSeek":
-        if (playerAudioEl && payload && Number.isFinite(payload.time)) {
-          const dur = Number.isFinite(playerAudioEl.duration) ? playerAudioEl.duration : 0;
-          playerAudioEl.currentTime = Math.max(0, Math.min(dur, payload.time));
-          STATE.player.currentTime = playerAudioEl.currentTime;
-          emitPlayerState();
-        }
-        break;
-      case "playerSelect":
-        if (payload && payload.id) selectClip(payload.id);
-        break;
-      case "playerDelete":
-        deleteClip(payload && payload.id);
-        break;
-      case "playerClear":
-        clearAllPlayer();
-        break;
-      case "playerSet":
-        if (payload) {
-          if ("loop" in payload) {
-            STATE.player.loop = !!payload.loop;
-            if (playerAudioEl) playerAudioEl.loop = STATE.player.loop;
-          }
-          if ("soloMode" in payload) {
-            STATE.player.soloMode = !!payload.soloMode;
-            syncAllMicGates();
-          }
-          if ("monitor" in payload) {
-            STATE.player.monitor = !!payload.monitor;
-            if (playerMonitorGain && audioCtx) {
-              playerMonitorGain.gain.setTargetAtTime(STATE.player.monitor ? 0.30 : 0.0, audioCtx.currentTime, 0.02);
-            }
-          }
-          if ("volume" in payload) {
-            STATE.player.volume = Math.max(0, Math.min(4.0, Number(payload.volume) || 0));
-            if (playerGain && audioCtx) {
-              playerGain.gain.setTargetAtTime(STATE.player.volume, audioCtx.currentTime, 0.02);
-            }
-          }
-          emitPlayerState();
-        }
-        break;
-      case "playerRecStart":
-        startLiveMicRecording();
-        break;
-      case "playerRecStop":
-        stopLiveMicRecording();
-        break;
-      case "playerRecToggle":
-        if (STATE.player.recording) stopLiveMicRecording();
-        else startLiveMicRecording();
-        break;
-      case "set":
-        Object.assign(STATE, payload);
-        applyState(payload);
-        break;
-      case "setEqBand":
-        STATE.eqBands[payload.index] = payload.value;
-        if (audioCtx) {
-          forEachChain(ch => ch.eqNodes[payload.index].gain.setTargetAtTime(payload.value, audioCtx.currentTime, 0.02));
-        }
-        break;
-      case "setReverb": {
-        const prevDecay = STATE.reverb.decay;
-        const prevRoom  = STATE.reverb.roomSize;
-        const prevDry   = STATE.reverb.dry;
-        const prevWet   = STATE.reverb.wetMix;
-        Object.assign(STATE.reverb, payload);
-        forEachChain(ch => {
-          if (STATE.reverb.wetMix !== prevWet || STATE.reverb.dry !== prevDry) {
-            ch.rebuildReverb();
-          }
-          if (STATE.reverb.decay !== prevDecay || STATE.reverb.roomSize !== prevRoom) {
-            ch.rebuildReverbImpulse();
-          }
-        });
-        break;
-      }
-      case "setEffect":
-        STATE.effect = payload.effect;
-        forEachChain(ch => ch.rebuildEffect());
-        break;
-      case "setPCBoost":
-        Object.assign(STATE.pcBoost, payload);
-        forEachChain(ch => ch.updatePCBoost());
-        break;
-      case "setProMic":
-        STATE.proMic = !!payload.enabled;
-        ui_state.proMic = STATE.proMic;
-        forEachChain(ch => ch.updateProMic());
-        break;
-      case "setEchoKill":
-        STATE.echoKill = !!payload.enabled;
-        forEachChain(ch => ch.updateEchoKill());
-        break;
-      case "setBgClean":
-        STATE.bgClean = !!payload.enabled;
-        ui_state.bgClean = STATE.bgClean;
-        forEachChain(ch => ch.updateBgClean());
-        break;
-      case "restart":
-        STATE.masterGain = 1.0; STATE.preAmp = 1.0; STATE.stereoWidth = 0; STATE.pitch = 0;
-        STATE.eqBands = [0,0,0,0,0,0,0,0,0,0]; STATE.effect = null;
-        STATE.reverb = { wetMix: 0, decay: 3.5, roomSize: 2.3, dry: true };
-        STATE.pcBoost = { enabled: false, db: 0 };
-        STATE.crystalVoice = true;
-        forEachChain(ch => ch.crystal.setEnabled(true));
-        STATE.proMic = false;
-        STATE.echoKill = true;
-        STATE.bgClean = false;
-        stopPlayback(true);
-        if (STATE.player.recording) stopLiveMicRecording();
-        window.TXRFakeMute = false;
-        window.TXRFakeDeafen = false;
-        if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-        forEachChain(ch => ch.hardRestart());
-        scanAudioDevices();
-        window.dispatchEvent(new CustomEvent("txrcore:restarted"));
-        break;
-      case "reset":
-        STATE.masterGain = 1.0; STATE.preAmp = 1.0; STATE.stereoWidth = 0; STATE.pitch = 0;
-        STATE.eqBands = [0,0,0,0,0,0,0,0,0,0]; STATE.effect = null;
-        STATE.reverb = { wetMix: 0, decay: 3.5, roomSize: 2.3, dry: true };
-        STATE.pcBoost = { enabled: false, db: 0 };
-        STATE.crystalVoice = true;
-        forEachChain(ch => ch.crystal.setEnabled(true));
-        STATE.proMic = false;
-        STATE.echoKill = true;
-        STATE.bgClean = false;
-        applyState();
-        forEachChain(ch => {
-          ch.rebuildEffect();
-          ch.rebuildReverb();
-          ch.rebuildReverbImpulse();
-          ch.rebuildProMic();
-          ch.rebuildPCBoost();
-          ch.updateStereoWidth();
-          ch.updateEchoKill();
-          ch.updateBgClean();
-        });
-        break;
-    }
-  });
-
-  function applyState(changes = STATE) {
-    if (!audioCtx) return;
-    const t = audioCtx.currentTime;
-    forEachChain(ch => {
-      ch.masterGain.gain.cancelScheduledValues(t);
-      ch.preAmp.gain.cancelScheduledValues(t);
-      ch.masterGain.gain.setTargetAtTime(STATE.masterGain, t, 0.02);
-      ch.preAmp.gain.setTargetAtTime(STATE.preAmp, t, 0.02);
-      ch.eqNodes.forEach((f, i) => f.gain.setTargetAtTime(STATE.eqBands[i] || 0, t, 0.02));
-      if ("pitch" in changes) ch.applyPitch(STATE.pitch);
-      if ("stereoWidth" in changes) ch.updateStereoWidth();
-      if ("proMic" in changes) ch.updateProMic();
-      if ("pcBoost" in changes) ch.updatePCBoost();
-      if ("echoKill" in changes) ch.updateEchoKill();
-      if ("bgClean" in changes) ch.updateBgClean();
-    });
-  }
-
-  function createEl(tag, cls, text) {
-    const el = document.createElement(tag);
-    if (cls) el.className = cls;
-    if (text != null) el.textContent = text;
-    return el;
-  }
-
-  function buildSlider({ label, min, max, step, value, format, onInput, color }) {
-    const wrap = createEl("div", "bc-slider");
-    const row = createEl("div", "bc-slider-row");
-    const lab = createEl("div", "bc-slider-label", label);
-    const valEl = createEl("div", "bc-slider-value", format(value));
-    const slider = createEl("input", "bc-range");
-    slider.type = "range";
-    slider.min = min; slider.max = max; slider.step = step; slider.value = value;
-    if (color) slider.style.setProperty("--bc-thumb", color);
-
-    row.appendChild(lab);
-    row.appendChild(slider);
-    row.appendChild(valEl);
-    wrap.appendChild(row);
-
-    slider.addEventListener("input", () => {
-      const v = parseFloat(slider.value);
-      valEl.textContent = format(v);
-      onInput(v);
-    });
-    return { el: wrap, set(v) { slider.value = v; valEl.textContent = format(v); } };
-  }
-
-  function buildLevelMeter() {
-    const wrap = createEl("div", "bc-meter-wrap");
-    const lbl = createEl("div", "bc-meter-label", "IN");
-    const bar = createEl("div", "bc-meter");
-    const fill = createEl("div", "bc-meter-fill");
-    bar.appendChild(fill);
-    const val = createEl("div", "bc-meter-val", "-∞");
-    wrap.appendChild(lbl); wrap.appendChild(bar); wrap.appendChild(val);
-    return { el: wrap, update(db) {
-      const pct = Math.max(0, Math.min(1, (db + 60) / 60));
-      fill.style.width = (pct * 100) + "%";
-      const sign = db >= 0 ? "+" : "";
-      val.textContent = !isFinite(db) ? "-∞" : `${sign}${db.toFixed(1)}dB`;
-    }};
-  }
-
-  function gainToDb(g) {
-    if (g <= 0) return -Infinity;
-    return 20 * Math.log10(g);
-  }
-
-  function fmtDb(db) {
-    if (!isFinite(db)) return "-∞";
-    const sign = db >= 0 ? "+" : "";
-    return `${sign}${db.toFixed(1)}dB`;
-  }
-
-  function buildMixerTab() {
-    const root = createEl("div", "bc-tab-content");
-    const meter = buildLevelMeter();
-    root.appendChild(meter.el);
-
-    const voiceButton = createEl("button", "bc-btn-bgclean");
-    function syncVoiceButton() {
-      voiceButton.classList.toggle("active", STATE.crystalVoice);
-      voiceButton.textContent = STATE.crystalVoice ? "Crystal Voice ON" : "Crystal Voice OFF";
-      voiceButton.setAttribute("aria-pressed", String(STATE.crystalVoice));
-    }
-    syncVoiceButton();
-    voiceButton.addEventListener("click", () => {
-      send("crystal", { enabled: !STATE.crystalVoice });
-      syncVoiceButton();
-    });
-    root.appendChild(voiceButton);
-
-    const masterSlider = buildSlider({
-      label: "Master Gain", color: "#ff3344",
-      min: 0, max: 8, step: 0.05, value: ui_state.masterGain,
-      format: (v) => fmtDb(gainToDb(v)),
-      onInput: (v) => { ui_state.masterGain = v; send("set", { masterGain: v }); }
-    });
-
-    const preAmpSlider = buildSlider({
-      label: "Pre-Amp", color: "#ff5577",
-      min: 0, max: 5, step: 0.05, value: ui_state.preAmp,
-      format: (v) => fmtDb(gainToDb(v)),
-      onInput: (v) => { ui_state.preAmp = v; send("set", { preAmp: v }); }
-    });
-
-    const widthSlider = buildSlider({
-      label: "Stereo Width", color: "#aa3366",
-      min: 0, max: 100, step: 1, value: ui_state.stereoWidth,
-      format: (v) => `${Math.round(v)}%`,
-      onInput: (v) => { ui_state.stereoWidth = v; send("set", { stereoWidth: v }); }
-    });
-
-    const pitchSlider = buildSlider({
-      label: "Pitch", color: "#ff9944",
-      min: -12, max: 12, step: 0.1, value: ui_state.pitch,
-      format: (v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}st`,
-      onInput: (v) => { ui_state.pitch = v; send("set", { pitch: v }); }
-    });
-
-    root.appendChild(masterSlider.el);
-    root.appendChild(preAmpSlider.el);
-    root.appendChild(widthSlider.el);
-    root.appendChild(pitchSlider.el);
-
-    const footer = createEl("div", "bc-row-end");
-
-    const proMicBtn = createEl("button", "bc-btn-promic", ui_state.proMic ? "Pro Mic 30K: ON" : "Pro Mic 30K: OFF");
-    if (ui_state.proMic) proMicBtn.classList.add("active");
-    proMicBtn.addEventListener("click", () => {
-      ui_state.proMic = !ui_state.proMic;
-      proMicBtn.classList.toggle("active", ui_state.proMic);
-      proMicBtn.textContent = ui_state.proMic ? "Pro Mic 30K: ON" : "Pro Mic 30K: OFF";
-      send("setProMic", { enabled: ui_state.proMic });
-      flashStatus(ui_state.proMic ? "Pro Mic 30K ON" : "Pro Mic 30K OFF");
-    });
-
-    const bgCleanBtn = createEl("button", "bc-btn-bgclean", ui_state.bgClean ? "BG Kill: ON" : "BG Kill: OFF");
-    if (ui_state.bgClean) bgCleanBtn.classList.add("active");
-    bgCleanBtn.addEventListener("click", () => {
-      ui_state.bgClean = !ui_state.bgClean;
-      bgCleanBtn.classList.toggle("active", ui_state.bgClean);
-      bgCleanBtn.textContent = ui_state.bgClean ? "BG Kill: ON" : "BG Kill: OFF";
-      send("setBgClean", { enabled: ui_state.bgClean });
-      flashStatus(ui_state.bgClean ? "BG Voice Kill ON" : "BG Voice Kill OFF");
-    });
-
-    const reset = createEl("button", "bc-btn-ghost", "Reset");
-    reset.addEventListener("click", () => {
-      ui_state.masterGain = 1.0; ui_state.preAmp = 1.0;
-      ui_state.stereoWidth = 0; ui_state.pitch = 0;
-      ui_state.eqBands = [0,0,0,0,0,0,0,0,0,0];
-      ui_state.effect = null;
-      ui_state.reverb = { wetMix: 0, decay: 3.5, roomSize: 2.3, dry: true };
-      ui_state.proMic = false;
-      ui_state.bgClean = false;
-      masterSlider.set(1.0); preAmpSlider.set(1.0);
-      widthSlider.set(0); pitchSlider.set(0);
-      send("reset");
-      renderActiveTab();
-    });
-    footer.appendChild(proMicBtn);
-    footer.appendChild(bgCleanBtn);
-    footer.appendChild(reset);
-    root.appendChild(footer);
-
-    UI._meterUpdate = meter.update;
-    return root;
-  }
-
-  function buildEffectsTab() {
-    const root = createEl("div", "bc-tab-content");
-    const meter = buildLevelMeter();
-    root.appendChild(meter.el);
-
-    const grid = createEl("div", "bc-effects-grid");
-    EFFECT_LIST.forEach((fx) => {
-      const cell = createEl("button", "bc-fx-cell");
-      if (ui_state.effect === fx.id) cell.classList.add("active");
-      cell.style.setProperty("--fx-color", fx.color);
-      const ic = createEl("div", "bc-fx-icon");
-      ic.innerHTML = fx.svg;
-      const nm = createEl("div", "bc-fx-name", fx.name);
-      cell.appendChild(ic); cell.appendChild(nm);
-      cell.addEventListener("click", () => {
-        const next = ui_state.effect === fx.id ? null : fx.id;
-        ui_state.effect = next;
-        send("setEffect", { effect: next });
-        renderActiveTab();
-      });
-      grid.appendChild(cell);
-    });
-    root.appendChild(grid);
-
-    const clearBtn = createEl("button", "bc-clear-effect", "✕  Clear Effect");
-    clearBtn.addEventListener("click", () => {
-      ui_state.effect = null;
-      send("setEffect", { effect: null });
-      renderActiveTab();
-    });
-    root.appendChild(clearBtn);
-
-    UI._meterUpdate = meter.update;
-    return root;
-  }
-
-  function buildEqTab() {
-    const root = createEl("div", "bc-tab-content");
-    const meter = buildLevelMeter();
-    root.appendChild(meter.el);
-
-    const grid = createEl("div", "bc-eq-grid");
-    for (let i = 0; i < 10; i++) {
-      const col = createEl("div", "bc-eq-col");
-      const valEl = createEl("div", "bc-eq-val", `${ui_state.eqBands[i] >= 0 ? "+" : ""}${ui_state.eqBands[i].toFixed(1)}`);
-      const slider = createEl("input", "bc-eq-slider");
-      slider.type = "range";
-      slider.min = -12; slider.max = 12; slider.step = 0.5;
-      slider.value = ui_state.eqBands[i];
-      slider.setAttribute("orient", "vertical");
-      const lbl = createEl("div", "bc-eq-label", EQ_LABELS[i]);
-      slider.addEventListener("input", () => {
-        const v = parseFloat(slider.value);
-        ui_state.eqBands[i] = v;
-        valEl.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
-        send("setEqBand", { index: i, value: v });
-      });
-      col.appendChild(valEl); col.appendChild(slider); col.appendChild(lbl);
-      grid.appendChild(col);
-    }
-    root.appendChild(grid);
-    UI._meterUpdate = meter.update;
-    return root;
-  }
-
-  function buildReverbTab() {
-    const root = createEl("div", "bc-tab-content");
-    const meter = buildLevelMeter();
-    root.appendChild(meter.el);
-
-    const wet = buildSlider({
-      label: "Wet Mix", color: "#cc3344",
-      min: 0, max: 2, step: 0.01, value: ui_state.reverb.wetMix,
-      format: (v) => `${Math.round(v * 100)}%`,
-      onInput: (v) => { ui_state.reverb.wetMix = v; ui_state.reverb.dry = v <= 0; send("setReverb", { wetMix: v, dry: ui_state.reverb.dry }); }
-    });
-    const decay = buildSlider({
-      label: "Decay", color: "#aa4477",
-      min: 0.1, max: 8, step: 0.1, value: ui_state.reverb.decay,
-      format: (v) => `${v.toFixed(1)}s`,
-      onInput: (v) => { ui_state.reverb.decay = v; send("setReverb", { decay: v }); }
-    });
-    const room = buildSlider({
-      label: "Room Size", color: "#ff5577",
-      min: 0.1, max: 6, step: 0.1, value: ui_state.reverb.roomSize,
-      format: (v) => `${v.toFixed(1)}s`,
-      onInput: (v) => { ui_state.reverb.roomSize = v; send("setReverb", { roomSize: v }); }
-    });
-
-    root.appendChild(wet.el); root.appendChild(decay.el); root.appendChild(room.el);
-    UI._meterUpdate = meter.update;
-    return root;
-  }
-
-  function buildPresetsTab() {
-    const root = createEl("div", "bc-tab-content");
-    const meter = buildLevelMeter();
-    root.appendChild(meter.el);
-
-    const list = createEl("div", "bc-preset-list");
-    PRESETS.forEach((p) => {
-      const card = createEl("button", "bc-preset");
-      const mid = createEl("div", "bc-preset-mid");
-      mid.appendChild(createEl("div", "bc-preset-name", p.name));
-      card.appendChild(mid);
-      card.addEventListener("click", () => {
-        ui_state.masterGain = p.master;
-        ui_state.preAmp = p.preAmp;
-        ui_state.pitch = p.pitch;
-        ui_state.effect = p.effect;
-        ui_state.reverb = Object.assign({}, p.reverb);
-        send("set", { masterGain: p.master, preAmp: p.preAmp, pitch: p.pitch });
-        send("setEffect", { effect: p.effect });
-        send("setReverb", p.reverb);
-        flashStatus(`Loaded: ${p.name}`);
-      });
-      list.appendChild(card);
-    });
-    root.appendChild(list);
-    UI._meterUpdate = meter.update;
-    return root;
-  }
-
-  function flashStatus(msg) {
-    if (!UI || !UI.statusEl) return;
-    const prev = UI.statusEl.textContent;
-    UI.statusEl.textContent = msg;
-    UI.statusEl.classList.add("flash");
-    setTimeout(() => {
-      UI.statusEl.classList.remove("flash");
-      UI.statusEl.textContent = prev;
-    }, 1400);
-  }
-
-  function renderActiveTab() {
-    if (!UI) return;
-    UI.body.innerHTML = "";
-    let content;
-    switch (activeTab) {
-      case "Mixer":   content = buildMixerTab(); break;
-      case "Effects": content = buildEffectsTab(); break;
-      case "EQ":      content = buildEqTab(); break;
-      case "Reverb":  content = buildReverbTab(); break;
-      case "Presets": content = buildPresetsTab(); break;
-    }
-    UI.body.appendChild(content);
-    Array.from(UI.tabBar.children).forEach((c) => {
-      c.classList.toggle("active", c.dataset.tab === activeTab);
-    });
-  }
-
-  function enableDrag(element, handle) {
-    let dragging = false, startX = 0, startY = 0, origX = 0, origY = 0, moved = false;
-    handle.style.cursor = "grab";
-    function down(e) {
-      if (e.button !== 0 && e.type !== 'touchstart') return;
-      const t = e.touches ? e.touches[0] : e;
-      dragging = true; moved = false;
-      startX = t.clientX; startY = t.clientY;
-      const r = element.getBoundingClientRect();
-      origX = r.left; origY = r.top;
-      element.style.right = "auto"; element.style.bottom = "auto";
-      element.style.left = origX + "px"; element.style.top = origY + "px";
-      handle.style.cursor = "grabbing";
-    }
-    function move(e) {
-      if (!dragging) return;
-      const t = e.touches ? e.touches[0] : e;
-      const dx = t.clientX - startX; const dy = t.clientY - startY;
-      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
-      element.style.left = Math.max(0, Math.min(window.innerWidth - element.offsetWidth, origX + dx)) + "px";
-      element.style.top = Math.max(0, Math.min(window.innerHeight - element.offsetHeight, origY + dy)) + "px";
-      if (moved) e.preventDefault();
-    }
-    function up() { 
-      dragging = false; handle.style.cursor = "grab";
-      if (moved) {
-         element.setAttribute('data-dragged', 'true');
-         setTimeout(() => element.removeAttribute('data-dragged'), 100);
-      }
-    }
-    handle.addEventListener("mousedown", down);
-    handle.addEventListener("touchstart", down, { passive: true });
-    window.addEventListener("mousemove", move, { passive: false });
-    window.addEventListener("touchmove", move, { passive: false });
-    window.addEventListener("mouseup", up);
-    window.addEventListener("touchend", up);
-  }
-
-  function buildShell() {
-    if (window.__TXR_CORE_UI_V3__ || document.getElementById("txr-core-host")) return;
-    injectStyles(); 
-
-    const root = createEl("div", "bc-root");
-    const launcher = createEl("button", "bc-launcher");
-    launcher.innerHTML = `<span class="bc-launcher-text">TXR CORE</span>`;
-    launcher.addEventListener("click", () => {
-      if (launcher.getAttribute('data-dragged')) return; 
-      panel.classList.remove("bc-panel-hidden");
-      panel.style.top = Math.max(20, (window.innerHeight - 450) / 2) + "px";
-      panel.style.left = Math.max(10, (window.innerWidth - 340) / 2) + "px";
-      launcher.classList.add("hidden");
-    });
-
-    const panel = createEl("div", "bc-panel bc-panel-hidden");
-    const header = createEl("div", "bc-header");
-    const headerLeft = createEl("div", "bc-header-left");
-    const closeBtn = createEl("button", "bc-icon-btn", "✕");
-    closeBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      panel.classList.add("bc-panel-hidden");
-      launcher.classList.remove("hidden");
-    });
-
-    const title = createEl("div", "bc-title", "TXR CORE");
-    headerLeft.appendChild(closeBtn); headerLeft.appendChild(title);
-
-    const headerRight = createEl("div", "bc-header-right");
-    const status = createEl("div", "bc-status");
-    const dot = createEl("span", "bc-status-dot");
-    const stxt = createEl("span", "bc-status-text", "Ready");
-    status.appendChild(dot); status.appendChild(stxt);
-    headerRight.appendChild(status);
-
-    header.appendChild(headerLeft); header.appendChild(headerRight);
-
-    const tabBar = createEl("div", "bc-tabbar");
-    TABS.forEach((t) => {
-      const b = createEl("button", "bc-tab", t);
-      b.dataset.tab = t; b.title = t;
-      b.addEventListener("click", () => { activeTab = t; renderActiveTab(); });
-      tabBar.appendChild(b);
-    });
-
-    const body = createEl("div", "bc-body");
-    const footer = createEl("div", "bc-footer", "Powered by ");
-    const sig = createEl("span", "bc-footer-sig", "TXR HUB");
-    footer.appendChild(sig);
-
-    panel.appendChild(header);
-    const mainArea = createEl("div", "bc-main-area");
-    mainArea.appendChild(tabBar); mainArea.appendChild(body);
-    panel.appendChild(mainArea); panel.appendChild(footer);
-
-    root.appendChild(panel); root.appendChild(launcher);
-    document.documentElement.appendChild(root);
-
-    enableDrag(panel, header); enableDrag(launcher, launcher);
-
-    UI = { root, panel, launcher, header, tabBar, body, statusEl: stxt, statusDot: dot };
-    renderActiveTab();
-  }
-
-  window.addEventListener("txrcore:levels", (ev) => {
-    if (!UI || !UI._meterUpdate) return;
-    UI._meterUpdate(ev.detail.in);
-  });
-
-  window.addEventListener("txrcore:ready", () => {
-    if (UI && UI.statusDot) {
-      UI.statusDot.classList.add("ready");
-      UI.statusEl.textContent = "Live";
-    }
-    flashStatus("Microphone Hooked");
-  });
-
-  function boot() {
-    if (window.__TXR_CORE_UI_V3__ || document.getElementById("txr-core-host")) return;
-    if (document.querySelector(".bc-root")) return;
-    buildShell();
-  }
-
-  function waitForDiscordAndBoot() {
-    if (window.__TXR_CORE_UI_V3__ || document.getElementById("txr-core-host")) return;
-    if (document.querySelector(".bc-root")) return;
-    const check = () => {
-      if (window.__TXR_CORE_UI_V3__ || document.getElementById("txr-core-host")) return;
-      if (document.getElementById("app-mount") || document.querySelector('[class*="app-"]')) boot();
-      else setTimeout(check, 200);
-    };
-    check();
-  }
-
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", waitForDiscordAndBoot);
-  else waitForDiscordAndBoot();
-
-  setInterval(() => {
-    if (window.__TXR_CORE_UI_V3__ || document.getElementById("txr-core-host")) return;
-    if (!document.querySelector(".bc-root")) boot();
-  }, 3000);
 })();
